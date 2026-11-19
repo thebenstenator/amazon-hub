@@ -476,7 +476,12 @@ function viewLog() {
           ${head}
           <span class="day-main">
             <span class="day-top"><b>${num(d.packages)} packages</b><b>${money(dayPay(d))}</b></span>
-            <span class="day-sub">${esc(areaName(d.areaId))} · ${esc(vehicleName(d.vehicleId))} · ${num(dayMiles(d))} mi (YTD ${num(ytd[d.id])})${d.bonus ? ` · +${money(d.bonus)} bonus` : ''}</span>
+            <span class="day-sub">${[
+              esc(vehicleName(d.vehicleId)),
+              d.odoStart != null ? `Start <b class="odo">${d.odoStart}</b>` : '',
+              d.odoEnd != null ? `${num(dayMiles(d))} mi (YTD ${num(ytd[d.id])})` : '<span class="warn-text">no end odo</span>',
+              d.bonus ? `+${money(d.bonus)} bonus` : '',
+            ].filter(Boolean).join(' · ')}</span>
           </span>
         </button>`).join('');
     } else {
@@ -764,7 +769,7 @@ function openDayForm(entry) {
     onInput(e) {
       const f = modalForm.elements;
       if (f.date.value) $('#modal-title').textContent = dayTitle(f.date.value);
-      $('#more-sum').textContent = [fmtShort(f.date.value || d.date), areaName(f.areaId.value), money(+f.rate.value || 0) + '/pkg', +f.bonus.value ? '+' + money(+f.bonus.value) : ''].filter(Boolean).join(' · ');
+      $('#more-sum').textContent = [fmtShort(f.date.value || d.date), activeAreas().length > 1 ? areaName(f.areaId.value) : '', money(+f.rate.value || 0) + '/pkg', +f.bonus.value ? '+' + money(+f.bonus.value) : ''].filter(Boolean).join(' · ');
       if (e.type === 'change' && e.target.name === 'areaId') f.rate.value = areaById(f.areaId.value)?.rate ?? '';
       if (e.type === 'change' && isNew && (e.target.name === 'vehicleId' || e.target.name === 'date')) {
         f.odoStart.value = suggestOdo(f.vehicleId.value, f.date.value, d.id) ?? '';
