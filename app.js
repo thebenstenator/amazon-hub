@@ -164,7 +164,12 @@ function yearsList() {
 
 /* ---------- calculations ---------- */
 const dayPay = (d) => (d.packages || 0) * (d.rate || 0) + (d.bonus || 0);
-const dayMiles = (d) => (d.odoStart != null && d.odoEnd != null && d.odoEnd >= d.odoStart ? d.odoEnd - d.odoStart : 0);
+// A day can use up to two vehicles: the main one plus an optional `vehicle2` { vehicleId, odoStart, odoEnd }.
+const dayLegs = (d) => [{ vehicleId: d.vehicleId, odoStart: d.odoStart, odoEnd: d.odoEnd }, ...(d.vehicle2?.vehicleId ? [d.vehicle2] : [])];
+const legMiles = (l) => (l.odoStart != null && l.odoEnd != null && l.odoEnd >= l.odoStart ? l.odoEnd - l.odoStart : 0);
+const dayMiles = (d) => sum(dayLegs(d), legMiles);
+const usesVehicle = (d, vehicleId) => dayLegs(d).some((l) => l.vehicleId === vehicleId);
+const vehicleDayMiles = (d, vehicleId) => sum(dayLegs(d).filter((l) => l.vehicleId === vehicleId), legMiles);
 function dayHours(d) {
   if (!d.startTime || !d.endTime) return 0;
   const [sh, sm] = d.startTime.split(':').map(Number);
@@ -200,10 +205,10 @@ function estTax(taxable) {
 // the next day's starting odometer count as personal driving.
 function businessUse(vehicleId, year) {
   const v = vehicleById(vehicleId);
-  const days = state.days.filter((d) => d.vehicleId === vehicleId && d.date.startsWith(year));
-  const business = sum(days, dayMiles);
+  const days = state.days.filter((d) => usesVehicle(d, vehicleId) && d.date.startsWith(year));
+  const business = sum(days, (d) => vehicleDayMiles(d, vehicleId));
   const readings = [
-    ...days.flatMap((d) => [d.odoStart, d.odoEnd]),
+    ...days.flatMap((d) => dayLegs(d).filter((l) => l.vehicleId === vehicleId).flatMap((l) => [l.odoStart, l.odoEnd])),
     ...state.expenses.filter((e) => e.vehicleId === vehicleId && e.date.startsWith(year)).map((e) => e.odometer),
     v?.startOdo?.[year],
   ].filter((x) => x != null && x > 0);
@@ -242,12 +247,13 @@ function summarize(from, to, forceMethods) {
 
   // The IRS lets you pick standard mileage or actual expenses separately for each vehicle.
   const perVehicle = state.vehicles.map((v) => {
-    const vDays = days.filter((d) => d.vehicleId === v.id);
-    const standard = sum(vDays, (d) => dayMiles(d) * mileageRate(d.date));
+    const vDays = days.filter((d) => usesVehicle(d, v.id));
+    const vMiles = (d) => vehicleDayMiles(d, v.id);
+    const standard = sum(vDays, (d) => vMiles(d) * mileageRate(d.date));
     const actual = sum(carExps.filter((e) => e.vehicleId === v.id), bizAmount);
     const pref = forceMethods?.[v.id] || v.deduction || state.settings.deduction;
     const method = pref === 'best' ? (standard >= actual ? 'standard' : 'actual') : pref;
-    return { v, miles: sum(vDays, dayMiles), standard, actual, method, deduction: method === 'standard' ? standard : actual };
+    return { v, miles: sum(vDays, vMiles), standard, actual, method, deduction: method === 'standard' ? standard : actual };
   }).filter((x) => x.miles || x.actual);
   // Car costs not tied to any vehicle can only be deducted as actual expenses.
   const unassignedCarExp = sum(carExps.filter((e) => !e.vehicleId || !vehicleById(e.vehicleId)), bizAmount);
@@ -266,9 +272,9 @@ function summarize(from, to, forceMethods) {
 
 function vehicleStats(from, to) {
   return state.vehicles.map((v) => {
-    const days = state.days.filter((d) => d.vehicleId === v.id && d.date >= from && d.date <= to);
+    const days = state.days.filter((d) => usesVehicle(d, v.id) && d.date >= from && d.date <= to);
     const exps = state.expenses.filter((e) => e.vehicleId === v.id && e.date >= from && e.date <= to);
-    const miles = sum(days, dayMiles);
+    const miles = sum(days, (d) => vehicleDayMiles(d, v.id));
     const fuel = sum(exps.filter((e) => e.category === 'fuel'), (e) => e.amount);
     const carCost = sum(exps.filter((e) => catOf(e.category).mileage), (e) => e.amount);
     // MPG from consecutive fill-ups that have both gallons and odometer (assumes filling to full)
@@ -283,15 +289,17 @@ function vehicleStats(from, to) {
   }).filter((x) => !x.v.archived || x.miles || x.carCost);
 }
 
-// Running year-to-date miles per vehicle, keyed by day-entry id.
+// Running year-to-date miles per vehicle, keyed by day-entry id (main vehicle) and id + ':2' (second vehicle).
 function vehicleYtdMap() {
   const map = {}, totals = {};
   [...state.days]
     .sort((a, b) => a.date.localeCompare(b.date) || (a.odoStart ?? 0) - (b.odoStart ?? 0))
     .forEach((d) => {
-      const k = d.vehicleId + '|' + d.date.slice(0, 4);
-      totals[k] = (totals[k] || 0) + dayMiles(d);
-      map[d.id] = totals[k];
+      dayLegs(d).forEach((l, i) => {
+        const k = l.vehicleId + '|' + d.date.slice(0, 4);
+        totals[k] = (totals[k] || 0) + legMiles(l);
+        map[i ? d.id + ':2' : d.id] = totals[k];
+      });
     });
   return map;
 }
@@ -299,8 +307,8 @@ function vehicleYtdMap() {
 // Best guess for today's starting odometer: the highest ending reading for that vehicle so far.
 function suggestOdo(vehicleId, date, excludeId) {
   const readings = state.days
-    .filter((d) => d.vehicleId === vehicleId && d.id !== excludeId && d.date <= date && d.odoEnd != null)
-    .map((d) => d.odoEnd);
+    .filter((d) => d.id !== excludeId && d.date <= date)
+    .flatMap((d) => dayLegs(d).filter((l) => l.vehicleId === vehicleId && l.odoEnd != null).map((l) => l.odoEnd));
   return readings.length ? Math.max(...readings) : null;
 }
 
@@ -479,7 +487,8 @@ function viewLog() {
             <span class="day-sub">${[
               esc(vehicleName(d.vehicleId)),
               d.odoStart != null ? `Start <b class="odo">${d.odoStart}</b>` : '',
-              d.odoEnd != null ? `${num(dayMiles(d))} mi (YTD ${num(ytd[d.id])})` : '<span class="warn-text">no end odo</span>',
+              d.odoEnd != null ? `${num(legMiles(d))} mi (YTD ${num(ytd[d.id])})` : '<span class="warn-text">no end odo</span>',
+              d.vehicle2?.vehicleId ? `+ ${esc(vehicleName(d.vehicle2.vehicleId))} ` + (d.vehicle2.odoEnd != null ? `${num(legMiles(d.vehicle2))} mi (YTD ${num(ytd[d.id + ':2'])})` : '<span class="warn-text">no end odo</span>') : '',
               d.bonus ? `+${money(d.bonus)} bonus` : '',
             ].filter(Boolean).join(' · ')}</span>
           </span>
@@ -738,7 +747,8 @@ function openDayForm(entry) {
   const v = (x) => (x == null ? '' : x);
   const dayTitle = (date) => (isNew ? 'Log ' : '') + fmtLong(date);
   // Open "More details" straight away if this day uses anything in it.
-  const usesExtras = d.bonus || d.notes || d.startTime || d.endTime
+  const v2 = d.vehicle2 || {};
+  const usesExtras = d.bonus || d.notes || d.startTime || d.endTime || v2.vehicleId
     || (d.areaId !== st.defaultAreaId && activeAreas().length > 1)
     || (areaById(d.areaId) && +d.rate !== +areaById(d.areaId).rate);
 
@@ -762,6 +772,14 @@ function openDayForm(entry) {
         ${field('Start time', `<input type="time" name="startTime" value="${v(d.startTime)}">`)}
         ${field('End time', `<input type="time" name="endTime" value="${v(d.endTime)}">`)}
       </div>
+      <fieldset class="second-vehicle">
+        <legend>Second vehicle <span class="muted">(if you used two today)</span></legend>
+        ${field('Vehicle', `<select name="vehicle2Id"><option value="">— None —</option>${options(withCurrent(activeVehicles(), state.vehicles, v2.vehicleId), v2.vehicleId)}</select>`)}
+        <div class="grid2 v2-odo" ${v2.vehicleId ? '' : 'hidden'}>
+          ${field('Odometer start', `<input type="number" name="odo2Start" inputmode="decimal" step="0.1" min="0" value="${v(v2.odoStart)}">`)}
+          ${field('Odometer end', `<input type="number" name="odo2End" inputmode="decimal" step="0.1" min="0" value="${v(v2.odoEnd)}">`)}
+        </div>
+      </fieldset>
       ${field('Notes', `<textarea name="notes" rows="2" placeholder="Route, weather, issues…">${esc(d.notes)}</textarea>`)}
     </details>`;
 
@@ -774,18 +792,24 @@ function openDayForm(entry) {
       if (e.type === 'change' && isNew && (e.target.name === 'vehicleId' || e.target.name === 'date')) {
         f.odoStart.value = suggestOdo(f.vehicleId.value, f.date.value, d.id) ?? '';
       }
+      if (e.type === 'change' && e.target.name === 'vehicle2Id') {
+        $('.v2-odo').hidden = !f.vehicle2Id.value;
+        if (f.vehicle2Id.value) f.odo2Start.value = suggestOdo(f.vehicle2Id.value, f.date.value, d.id) ?? '';
+      }
       const tmp = {
         packages: +f.packages.value || 0, rate: +f.rate.value || 0, bonus: +f.bonus.value || 0,
-        odoStart: numOrNull(f.odoStart.value), odoEnd: numOrNull(f.odoEnd.value),
+        vehicleId: f.vehicleId.value, odoStart: numOrNull(f.odoStart.value), odoEnd: numOrNull(f.odoEnd.value),
+        vehicle2: f.vehicle2Id.value ? { vehicleId: f.vehicle2Id.value, odoStart: numOrNull(f.odo2Start.value), odoEnd: numOrNull(f.odo2End.value) } : null,
         startTime: f.startTime.value, endTime: f.endTime.value,
       };
+      const badOdo = dayLegs(tmp).some((l) => l.odoEnd != null && l.odoStart != null && l.odoEnd < l.odoStart);
       const hrs = dayHours(tmp);
       // Miles since this car's last logged delivery = personal driving (feeds business-use %).
       const last = suggestOdo(f.vehicleId.value, f.date.value, d.id);
       const personal = last != null && tmp.odoStart != null ? tmp.odoStart - last : 0;
       $('#day-preview').innerHTML = `
         <div>Earnings<b>${money(dayPay(tmp))}</b></div>
-        <div>Miles<b>${tmp.odoEnd != null && tmp.odoStart != null && tmp.odoEnd < tmp.odoStart ? '<span class="bad">check</span>' : num(dayMiles(tmp), 1)}</b></div>
+        <div>Miles<b>${badOdo ? '<span class="bad">check</span>' : num(dayMiles(tmp), 1)}</b></div>
         ${hrs ? `<div>Hours<b>${num(hrs, 1)}</b></div>` : ''}
         ${personal > 0 ? `<div>Personal since last<b>${num(personal, 1)} mi</b></div>` : ''}`;
     },
@@ -800,15 +824,20 @@ function openDayForm(entry) {
         vehicleId: fd.vehicleId,
         odoStart: numOrNull(fd.odoStart),
         odoEnd: numOrNull(fd.odoEnd),
+        vehicle2: fd.vehicle2Id ? { vehicleId: fd.vehicle2Id, odoStart: numOrNull(fd.odo2Start), odoEnd: numOrNull(fd.odo2End) } : null,
         startTime: fd.startTime || '',
         endTime: fd.endTime || '',
         notes: (fd.notes || '').trim(),
       };
       if (!rec.date) { alert('Please pick a date.'); return false; }
-      if (rec.odoStart != null && rec.odoEnd != null && rec.odoEnd < rec.odoStart) {
-        alert('Ending odometer is lower than the starting odometer.'); return false;
+      if (rec.vehicle2 && rec.vehicle2.vehicleId === rec.vehicleId) { alert('The second vehicle is the same as the main one. Pick a different vehicle, or set it to None.'); return false; }
+      for (const l of dayLegs(rec)) {
+        const name = rec.vehicle2 ? ` for ${vehicleName(l.vehicleId)}` : '';
+        if (l.odoStart != null && l.odoEnd != null && l.odoEnd < l.odoStart) {
+          alert(`Ending odometer${name} is lower than the starting odometer.`); return false;
+        }
+        if (l.odoStart != null && l.odoEnd != null && l.odoEnd - l.odoStart > 1000 && !confirm(`That’s ${num(l.odoEnd - l.odoStart)} miles in one day${name}. Save anyway?`)) return false;
       }
-      if (rec.odoStart != null && rec.odoEnd != null && rec.odoEnd - rec.odoStart > 1000 && !confirm(`That’s ${num(rec.odoEnd - rec.odoStart)} miles in one day. Save anyway?`)) return false;
       const i = state.days.findIndex((x) => x.id === rec.id);
       if (i >= 0) state.days[i] = rec; else state.days.push(rec);
       ui.weekOf = weekStart(rec.date);
@@ -991,7 +1020,7 @@ function openVehicleForm(veh) {
 function removeItem(listKey, id, refKey, defaultKey) {
   const active = state[listKey].filter((x) => !x.archived);
   if (active.length <= 1) { alert('You need at least one.'); return false; }
-  const used = state.days.some((d) => d[refKey] === id) || state.expenses.some((e) => e[refKey] === id);
+  const used = state.days.some((d) => d[refKey] === id || (refKey === 'vehicleId' && d.vehicle2?.vehicleId === id)) || state.expenses.some((e) => e[refKey] === id);
   if (used) state[listKey].find((x) => x.id === id).archived = true;
   else state[listKey] = state[listKey].filter((x) => x.id !== id);
   if (state.settings[defaultKey] === id) state.settings[defaultKey] = state[listKey].find((x) => !x.archived).id;
@@ -1041,10 +1070,12 @@ function exportCSV(kind) {
   const csv = (rows) => rows.map((r) => r.map((x) => { const s = String(x ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(',')).join('\r\n');
   let rows;
   if (kind === 'days') {
-    rows = [['Date', 'Area', 'Rate', 'Packages', 'Bonus', 'Earnings', 'Vehicle', 'Odometer start', 'Odometer end', 'Miles', 'Start time', 'End time', 'Hours', 'Notes']];
+    rows = [['Date', 'Area', 'Rate', 'Packages', 'Bonus', 'Earnings', 'Vehicle', 'Odometer start', 'Odometer end', 'Miles', 'Vehicle 2', 'Vehicle 2 odometer start', 'Vehicle 2 odometer end', 'Vehicle 2 miles', 'Total miles', 'Start time', 'End time', 'Hours', 'Notes']];
     [...state.days].sort((a, b) => a.date.localeCompare(b.date)).forEach((d) => rows.push([
       d.date, areaName(d.areaId), d.rate, d.packages, d.bonus, dayPay(d).toFixed(2), vehicleName(d.vehicleId),
-      d.odoStart, d.odoEnd, dayMiles(d).toFixed(1), d.startTime, d.endTime, dayHours(d) ? dayHours(d).toFixed(2) : '', d.notes,
+      d.odoStart, d.odoEnd, legMiles(d).toFixed(1),
+      d.vehicle2?.vehicleId ? vehicleName(d.vehicle2.vehicleId) : '', d.vehicle2?.odoStart, d.vehicle2?.odoEnd, d.vehicle2?.vehicleId ? legMiles(d.vehicle2).toFixed(1) : '',
+      dayMiles(d).toFixed(1), d.startTime, d.endTime, dayHours(d) ? dayHours(d).toFixed(2) : '', d.notes,
     ]));
   } else {
     useCache.clear();

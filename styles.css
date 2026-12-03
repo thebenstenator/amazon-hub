@@ -243,3 +243,6 @@ details.more[open] summary::before { transform: rotate(90deg); }
 details.more summary .muted { font-weight: normal; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .modal-actions .spacer { flex: 1; }
 [hidden] { display: none !important; }
+fieldset.second-vehicle { border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px 2px; margin: 0 0 12px; }
+fieldset.second-vehicle legend { padding: 0 6px; font-weight: 600; font-size: 14px; }
+fieldset.second-vehicle legend .muted { font-weight: normal; font-size: 13px; }
